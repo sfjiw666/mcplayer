@@ -113,8 +113,23 @@ async function doConnect(args) {
   //   用户在浏览器完成登录(含邮箱验证码/双因素在内的全部验证都在微软页面进行)
   const msaHooks = {}
   if (args.auth === 'microsoft') {
+    // 防止并发授权互相顶掉设备码：页面"开始授权"的流程进行中时，进服会新建
+    // 第二个 Authflow 弹出新码，把用户还没输的旧码作废——必须先完成或取消。
+    if (msaRunning) {
+      connecting = false
+      throw new Error('设备码授权正在进行中：请先在浏览器完成上方提示的授权，再点进入服务器（完成后会自动缓存令牌）')
+    }
     if (args.profilesFolder) {
       msaHooks.profilesFolder = args.profilesFolder
+      // 缓存诊断：有缓存文件时提示将走静默登录
+      try {
+        const dir = args.profilesFolder
+        if (require('fs').existsSync(dir)) {
+          const cached = require('fs').readdirSync(dir).filter((f) => f.endsWith('-cache.json'))
+          if (cached.length) console.error(`[msa] 检测到缓存令牌(${cached.length} 个)，将尝试静默登录(缓存键: ${args.username})`)
+          else console.error(`[msa] 缓存目录为空，将需要设备码授权(缓存键: ${args.username})`)
+        }
+      } catch (e) { /* 诊断日志失败不影响 */ }
     }
     msaHooks.onMsaCode = (resp) => {
       const r = resp || {}
@@ -1007,16 +1022,16 @@ const HANDLERS = {
     })()
     return { started: true, username }
   },
-  // 缓存状态：msa_cache 目录下存在 *-cache.json 即视为已有令牌
+  // 缓存状态：msa_cache 目录下存在 *-cache.json 即视为已有令牌；list 供诊断缓存键匹配
   msa_status: async (a) => {
     const fs = require('fs')
     const dir = a.profilesFolder
     try {
-      if (!dir || !fs.existsSync(dir)) return { cached: false, files: 0 }
+      if (!dir || !fs.existsSync(dir)) return { cached: false, files: 0, list: [] }
       const files = fs.readdirSync(dir).filter((f) => f.endsWith('-cache.json'))
-      return { cached: files.length > 0, files: files.length }
+      return { cached: files.length > 0, files: files.length, list: files.slice(0, 5) }
     } catch (e) {
-      return { cached: false, files: 0, error: String(e.message || e) }
+      return { cached: false, files: 0, list: [], error: String(e.message || e) }
     }
   },
   connect: doConnect,

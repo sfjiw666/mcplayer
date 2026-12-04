@@ -67,7 +67,7 @@ HELP_TEXT = """🎮 Minecraft 玩家插件
 提示: 也可以直接 @机器人 用自然语言指挥(需要已进服)。"""
 
 
-@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.0")
+@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.1")
 class McPlayerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -367,7 +367,7 @@ class McPlayerPlugin(Star):
             "is_raining": False,
             "players": [],
             "viewer_port": self._cfg("node").get("viewer_port") or 3000,
-            "msa": self._msa_state,
+            "msa": self._msa_view(),
             "auth_mode": self._cfg("server").get("auth") or "offline",
             "username": self._cfg("server").get("username") or "AstrBot",
         }
@@ -517,6 +517,13 @@ class McPlayerPlugin(Star):
             if action == "join":
                 if self.bridge_online():
                     return json_response({"message": "机器人已在线"})
+                # 微软正版且设备码授权进行中 → 先完成浏览器授权，否则新连接会把当前码作废
+                if (self._cfg("server").get("auth") or "offline") == "microsoft" and self._msa_state:
+                    return error_response(
+                        "微软设备码授权正在进行中：请先按页面顶部提示在浏览器完成授权，完成后再点进入服务器"
+                        "（完成后令牌自动缓存，下次进服免授权）",
+                        status_code=409,
+                    )
                 args = self._build_connect_args()
                 await self.bridge.start()
                 data = await self.bridge.request("connect", args, timeout=90)
@@ -592,7 +599,7 @@ class McPlayerPlugin(Star):
             "online": self.bridge_online(),
             "agent_mode": self.agent.running_mode,
             "busy": None,
-            "msa": self._msa_state,
+            "msa": self._msa_view(),
             "auth_mode": self._cfg("server").get("auth") or "offline",
             "username": self._cfg("server").get("username") or "AstrBot",
         }
@@ -668,7 +675,8 @@ class McPlayerPlugin(Star):
                 self._msa_state = {
                     "user_code": code,
                     "verification_uri": uri,
-                    "expires_in": data.get("expires_in"),
+                    "expires_in": data.get("expires_in") or 900,
+                    "issued_at": int(self._time_mod.time()),
                 }
                 self._record_event("login", f"正版授权待完成: 打开 {uri} 输入 {code}")
                 if code and code != self._msa_pushed_code:
@@ -771,6 +779,17 @@ class McPlayerPlugin(Star):
     def _sync_runtime(self):
         mcagent._RT["bridge"] = self.bridge
 
+    def _msa_view(self) -> dict | None:
+        """给 UI 的授权状态：附带过期计算（代码过期后提示重新发起）。"""
+        if not self._msa_state:
+            return None
+        state = dict(self._msa_state)
+        issued = state.get("issued_at")
+        expires_in = int(state.get("expires_in") or 900)
+        if isinstance(issued, (int, float)) and self._time_mod.time() - issued > expires_in:
+            state["expired"] = True
+        return state
+
     # ================= 指令 =================
 
     @filter.command_group("mc")
@@ -809,6 +828,7 @@ class McPlayerPlugin(Star):
         if not self._is_admin(event):
             yield event.plain_result("⛔ 该指令仅管理员可用")
             return
+        srv = self._cfg("server")
         tokens = self._tokens(event, "join")
         host = tokens[0] if len(tokens) >= 1 else None
         try:
@@ -817,10 +837,21 @@ class McPlayerPlugin(Star):
             yield event.plain_result("端口必须是数字")
             return
         username = tokens[2] if len(tokens) >= 3 else None
+        if username and (srv.get("auth") or "offline") == "microsoft":
+            # 正版模式的用户名是令牌缓存键：临时指定会分裂缓存导致重复授权，故忽略
+            username = None
+            yield event.plain_result("ℹ️ 微软正版模式下忽略临时游戏 ID（令牌按配置的用户名缓存），游戏内 ID 以微软账号为准")
         connect_args = self._build_connect_args(host, port, username)
 
         if self.bridge_online():
             yield event.plain_result("机器人已在线，请先 /mc leave")
+            return
+
+        # 微软正版且设备码授权进行中 → 先完成浏览器授权，避免新连接顶掉当前设备码
+        if (srv.get("auth") or "offline") == "microsoft" and self._msa_state:
+            yield event.plain_result(
+                "🔐 微软设备码授权正在进行中：请先按上方提示在浏览器完成授权再试（完成后令牌自动缓存，下次进服免授权）"
+            )
             return
 
         self._runtime_push.add(event.unified_msg_origin)

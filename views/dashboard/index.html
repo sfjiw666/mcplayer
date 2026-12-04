@@ -346,11 +346,14 @@
           el.style.display = "";
           const uri = msa.verification_uri || "https://www.microsoft.com/link";
           const code = msa.user_code;
+          const expired = !!msa.expired;
           el.innerHTML =
-            '<h2>🔐 ' + t("msaTitle", "微软正版授权待完成") + "</h2>" +
+            '<h2>' + (expired ? "⚠️ " + t("msaExpired", "授权代码已过期，请重新发起授权") : "🔐 " + t("msaTitle", "微软正版授权待完成")) + "</h2>" +
             '<div class="step">1️⃣ ' + t("msaOpen", "在浏览器打开") + ': <span class="uri mono">' + esc(uri) + "</span></div>" +
             '<div class="step">2️⃣ ' + t("msaEnter", "输入代码") + ': <span class="code">' + esc(code) + "</span></div>" +
-            '<div class="step">' + t("msaHint", "在微软页面完成登录即可——邮箱验证码、双因素验证都在浏览器里操作。授权一次后令牌会缓存，之后自动登录。") + "</div>" +
+            (expired
+              ? ""
+              : '<div class="step">' + t("msaHint", "在微软页面完成登录即可——邮箱验证码、双因素验证都在浏览器里操作。授权一次后令牌会缓存，之后自动登录。") + "</div>") +
             '<div class="msa-actions">' +
             '<button id="msaCopyUri">' + t("msaCopyUri", "复制链接") + "</button>" +
             '<button id="msaCopyCode">' + t("msaCopyCode", "复制代码") + "</button>" +
