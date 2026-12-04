@@ -67,7 +67,7 @@ HELP_TEXT = """🎮 Minecraft 玩家插件
 提示: 也可以直接 @机器人 用自然语言指挥(需要已进服)。"""
 
 
-@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.1")
+@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.2")
 class McPlayerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -517,17 +517,14 @@ class McPlayerPlugin(Star):
         try:
             if action == "join":
                 if self.bridge_online():
-                    return json_response({"message": "机器人已在线"})
+                    # join 语义为重连/换服：断开旧连接后继续
+                    await self._graceful_disconnect(wait=2.0, note="网页重连：断开旧连接")
                 # 状态自愈：Node 端实际仍在线而 Python 状态丢失(重载/事件丢失)时，先断开清场
                 try:
                     ping = await self.bridge.request("ping", timeout=10)
                     if ping.get("online"):
                         logger.info(f"[{PLUGIN_NAME}] 检测到 Node 端仍在线而状态不同步，先断开旧连接")
-                        try:
-                            await self.bridge.request("disconnect", timeout=30)
-                        except Exception:
-                            pass
-                        self._mc_online = False
+                        await self._graceful_disconnect(wait=2.0)
                 except Exception:
                     pass
                 # 微软正版且设备码授权进行中 → 先完成浏览器授权，否则新连接会把当前码作废
@@ -539,7 +536,7 @@ class McPlayerPlugin(Star):
                     )
                 args = self._build_connect_args()
                 await self.bridge.start()
-                data = await self.bridge.request("connect", args, timeout=90)
+                data = await self._connect_with_retry(args)
                 self._connect_args = args
                 self._reconnects = 0
                 self._record_event("info", f"进入服务器 {args['host']}:{args['port']} (网页)")
@@ -767,6 +764,14 @@ class McPlayerPlugin(Star):
 
     async def _handle_disconnect(self, reason: str):
         safety = self._cfg("safety")
+        # 同名会话未释放时自动重连只会循环被踢，必须等服务器释放旧会话
+        if "already connected" in (reason or "").lower():
+            self._reconnecting = False
+            await self.push_text(
+                "⚠️ 同名账号仍连接在服务器/代理上(旧会话未释放)，已暂停自动重连。"
+                "等待约 30 秒或结束服务器上的旧会话后再 /mc join。"
+            )
+            return
         if not safety.get("auto_reconnect", True) or not self._connect_args:
             if reason:
                 await self.push_text(f"🔌 与服务器断开: {reason or '未知原因'}")
@@ -796,6 +801,33 @@ class McPlayerPlugin(Star):
 
     def _sync_runtime(self):
         mcagent._RT["bridge"] = self.bridge
+
+    async def _connect_with_retry(self, args: dict, retries: int = 1):
+        """连接服务器；遇到服务器会话未释放(already connected)时等待后自动重试。"""
+        try:
+            return await self.bridge.request("connect", args, timeout=75)
+        except BridgeError as e:
+            if "already connected" in str(e).lower() and retries > 0:
+                logger.warning(f"[{PLUGIN_NAME}] 服务器报告同名玩家仍在线，等待 8 秒后重试")
+                await asyncio.sleep(8)
+                return await self.bridge.request("connect", args, timeout=75)
+            raise
+
+    async def _graceful_disconnect(self, wait: float = 2.0, note: str | None = None):
+        """断开现有连接并等待服务器释放旧会话（立即重连同名会被代理拒绝）。"""
+        if self.agent.running_mode:
+            try:
+                await self.agent.stop_auto()
+            except Exception as e:
+                logger.warning(f"[{PLUGIN_NAME}] 停止自动游玩失败: {e}")
+        try:
+            await self.bridge.request("disconnect", timeout=30)
+        except Exception as e:
+            logger.warning(f"[{PLUGIN_NAME}] 断开时异常(仍继续): {e}")
+        self._mc_online = False
+        if note:
+            logger.info(f"[{PLUGIN_NAME}] {note}")
+        await asyncio.sleep(wait)
 
     def _msa_view(self) -> dict | None:
         """给 UI 的授权状态：附带过期计算（代码过期后提示重新发起）。"""
@@ -862,19 +894,16 @@ class McPlayerPlugin(Star):
         connect_args = self._build_connect_args(host, port, username)
 
         if self.bridge_online():
-            yield event.plain_result("机器人已在线，请先 /mc leave")
-            return
+            # join 的语义是"进入(指定)服务器"：已在线时视为重连/换服，断开旧连接后继续
+            yield event.plain_result("🔄 检测到机器人已在线，正在断开旧连接...")
+            await self._graceful_disconnect(wait=2.0)
 
         # 状态自愈：Node 端实际仍在线而 Python 状态丢失(重载/事件丢失)时，先断开清场
         try:
             ping = await self.bridge.request("ping", timeout=10)
             if ping.get("online"):
                 yield event.plain_result("ℹ️ 检测到旧连接仍存活，正在清场后重新进入...")
-                try:
-                    await self.bridge.request("disconnect", timeout=30)
-                except Exception:
-                    pass
-                self._mc_online = False
+                await self._graceful_disconnect(wait=2.0, note="状态不同步自愈")
         except Exception:
             pass
 
@@ -892,7 +921,7 @@ class McPlayerPlugin(Star):
         )
         try:
             await self.bridge.start()
-            data = await self.bridge.request("connect", connect_args, timeout=75)
+            data = await self._connect_with_retry(connect_args)
             self._connect_args = connect_args
             self._reconnects = 0
             yield event.plain_result(
@@ -901,7 +930,12 @@ class McPlayerPlugin(Star):
             )
         except BridgeError as e:
             msg = str(e)
-            if "protocol" in msg.lower() or "unsupported" in msg.lower():
+            if "already connected" in msg.lower():
+                msg += (
+                    "\n💡 服务器/代理上还有同名玩家的旧会话未释放(通常是刚才断开太快)。"
+                    "\n解决: 等待约 30 秒后再 /mc join；或联系服主在代理端结束旧会话。"
+                )
+            elif "protocol" in msg.lower() or "unsupported" in msg.lower():
                 # 版本兼容问题：附带当前支持的版本范围与升级指引
                 try:
                     vers = await self.bridge.request("versions", timeout=15)

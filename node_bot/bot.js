@@ -248,6 +248,9 @@ async function doConnect(args) {
       cleanup()
       releaseLock()
       let msg = String(err && err.message ? err.message : err)
+      if (/already connected/i.test(msg)) {
+        msg += '。服务器/代理提示同名玩家仍在线——旧会话尚未释放，请等待约 10 秒后重试，或在服务器端结束旧会话(也可等插件自动重试)'
+      }
       if (/unsupported protocol/i.test(msg)) {
         const latest = latestPlayableVersions(1)[0] || '未知'
         msg += `。服务器版本过新: 当前 Node 依赖最高支持 ${latest}。` +
