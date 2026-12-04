@@ -123,6 +123,31 @@
       .slot .dur i { display: block; height: 100%; background: #4caf50; }
       .inv-empty { color: var(--muted); font-size: 13px; padding: 18px 4px; text-align: center; }
       .inv-agg { font-size: 12px; color: var(--muted); margin-top: 6px; word-break: break-all; }
+      /* ---- 微软正版授权横幅 ---- */
+      .msa-banner {
+        background: linear-gradient(135deg, rgba(59, 130, 246, 0.14), rgba(16, 185, 129, 0.10));
+        border: 1px solid var(--accent); border-radius: 12px; padding: 12px 14px; margin-bottom: 14px;
+      }
+      .msa-banner h2 { margin: 0 0 6px; font-size: 15px; }
+      .msa-banner .step { font-size: 13px; margin: 4px 0; }
+      .msa-banner .code {
+        font-family: ui-monospace, Consolas, monospace; font-size: 20px; font-weight: 700;
+        letter-spacing: 2px; color: var(--accent); user-select: all;
+      }
+      .msa-banner .uri { font-size: 12px; word-break: break-all; color: var(--muted); }
+      .msa-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+      /* ---- 正版登录卡片 ---- */
+      .auth-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+      .auth-row .lab { font-size: 13px; color: var(--muted); }
+      .seg.wide button { padding: 6px 16px; }
+      .msa-state { font-size: 13px; padding: 8px 10px; border-radius: 8px; margin: 8px 0; }
+      .msa-state.ok { background: rgba(34, 197, 94, 0.12); color: var(--ok); }
+      .msa-state.none { background: var(--chip); color: var(--muted); }
+      .msa-state.wait { background: rgba(59, 130, 246, 0.12); color: var(--accent); }
+      .uinput {
+        border: 1px solid var(--border); background: var(--bg); color: var(--text);
+        padding: 6px 10px; border-radius: 8px; font-size: 13px; width: 150px;
+      }
       .toast {
         position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(20px);
         background: var(--text); color: var(--bg); padding: 8px 18px; border-radius: 10px;
@@ -144,6 +169,7 @@
 
       <div class="grid">
         <div>
+          <div class="msa-banner" id="msaBanner" style="display: none"></div>
           <div class="card">
             <h2 id="shotTitle">游戏画面</h2>
             <div class="shotbox" id="shotbox">
@@ -185,6 +211,27 @@
           <div class="card">
             <h2 id="invTitle">背包</h2>
             <div id="invBox"></div>
+          </div>
+          <div class="card" id="msaCard">
+            <h2 id="msaCardTitle">微软正版登录</h2>
+            <div id="msaCardBody">
+              <div class="auth-row">
+                <span class="lab" id="msaModeLab">认证方式:</span>
+                <div class="seg wide">
+                  <button id="authOffline">离线模式</button>
+                  <button id="authMicrosoft">微软正版</button>
+                </div>
+              </div>
+              <div class="auth-row">
+                <span class="lab" id="msaUserLab">用户名(令牌缓存名):</span>
+                <input class="uinput" id="msaUsername" value="AstrBot" />
+                <button id="msaSaveUser">保存</button>
+              </div>
+              <div id="msaStateLine"></div>
+              <div class="msa-actions">
+                <button class="primary" id="msaStartBtn">开始设备码授权</button>
+              </div>
+            </div>
           </div>
           <div class="card">
             <h2 id="ctrlTitle">控制台</h2>
@@ -233,6 +280,12 @@
           $("statusTitle").textContent = t("status", "机器人状态");
           $("ctrlTitle").textContent = t("control", "控制台");
           $("invTitle").textContent = t("inventory", "背包");
+          $("msaCardTitle").textContent = t("msaCardTitle", "微软正版登录");
+          $("msaModeLab").textContent = t("authMode", "认证方式") + ":";
+          $("authOffline").textContent = t("authOffline", "离线模式");
+          $("authMicrosoft").textContent = t("authMicrosoft", "微软正版");
+          $("msaUserLab").textContent = t("msaUsernameLabel", "用户名(令牌缓存名)") + ":";
+          $("msaSaveUser").textContent = t("saveBtn", "保存");
           $("btnJoin").textContent = t("join", "进入服务器");
           $("btnLeave").textContent = t("leave", "离开服务器");
           $("btnStop").textContent = t("stop", "停止当前动作");
@@ -266,6 +319,46 @@
         }
 
         // ---------- 状态渲染 ----------
+        // ---------- 微软正版授权横幅 ----------
+        function copyText(text, tip) {
+          const done = () => toast(t("copied", "已复制") + ": " + tip);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+          } else {
+            fallbackCopy(text, done);
+          }
+        }
+        function fallbackCopy(text, done) {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.cssText = "position:fixed;left:-9999px";
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); done(); } catch (e) { toast(t("copyFail", "复制失败，请手动选择复制")); }
+          document.body.removeChild(ta);
+        }
+        function renderMsa(msa) {
+          const el = $("msaBanner");
+          if (!msa || !msa.user_code) {
+            el.style.display = "none";
+            return;
+          }
+          el.style.display = "";
+          const uri = msa.verification_uri || "https://www.microsoft.com/link";
+          const code = msa.user_code;
+          el.innerHTML =
+            '<h2>🔐 ' + t("msaTitle", "微软正版授权待完成") + "</h2>" +
+            '<div class="step">1️⃣ ' + t("msaOpen", "在浏览器打开") + ': <span class="uri mono">' + esc(uri) + "</span></div>" +
+            '<div class="step">2️⃣ ' + t("msaEnter", "输入代码") + ': <span class="code">' + esc(code) + "</span></div>" +
+            '<div class="step">' + t("msaHint", "在微软页面完成登录即可——邮箱验证码、双因素验证都在浏览器里操作。授权一次后令牌会缓存，之后自动登录。") + "</div>" +
+            '<div class="msa-actions">' +
+            '<button id="msaCopyUri">' + t("msaCopyUri", "复制链接") + "</button>" +
+            '<button id="msaCopyCode">' + t("msaCopyCode", "复制代码") + "</button>" +
+            "</div>";
+          $("msaCopyUri").onclick = () => copyText(uri, t("msaCopyUri", "复制链接"));
+          $("msaCopyCode").onclick = () => copyText(code, t("msaCopyCode", "复制代码"));
+        }
+
         function renderStatus(s) {
           state.lastStatus = s;
           const on = !!s.online;
@@ -309,6 +402,8 @@
             ? t("autoOff", "停止自动游玩")
             : t("autoOn", "开启自动游玩");
 
+          renderMsa(s.msa);
+          renderMsaCard(s);
           // 在线时节流刷新背包(跟随状态流，最多 6s 一次)
           if (on) {
             const now = Date.now();
@@ -411,6 +506,67 @@
           }
         }
 
+        // ---------- 正版登录卡片(静态结构，只更新动态部分) ----------
+        let msaCacheState = { cached: false };
+        async function renderMsaCard(s) {
+          if (!s) { s = state.lastStatus || {}; }
+          const auth = s.auth_mode || "offline";
+          const username = s.username || "AstrBot";
+          const isMs = auth === "microsoft";
+
+          $("authOffline").classList.toggle("active", !isMs);
+          $("authMicrosoft").classList.toggle("active", isMs);
+          // 输入框未聚焦时同步配置值
+          const input = $("msaUsername");
+          if (document.activeElement !== input && input.value !== username) input.value = username;
+
+          if (!isMs) {
+            $("msaStateLine").innerHTML =
+              '<div class="msa-state none">' + t("msaCardOffline", "当前为离线模式。切换到微软正版后，可在本页面完成设备码授权(支持邮箱验证/双因素账号)。") + "</div>";
+            $("msaStartBtn").disabled = true;
+            $("msaStartBtn").textContent = t("msaStartBtn", "开始设备码授权");
+            return;
+          }
+
+          // 拉取缓存状态
+          try {
+            msaCacheState = await bridge.apiGet("msa/status", { username });
+          } catch (e) { /* 忽略，按无缓存处理 */ }
+
+          const waiting = !!s.msa;
+          const stateLine = $("msaStateLine");
+          if (waiting) {
+            stateLine.innerHTML = '<div class="msa-state wait">⏳ ' + t("msaWaiting", "等待浏览器授权中...完成后会自动缓存令牌") + "</div>";
+          } else if (msaCacheState && msaCacheState.cached) {
+            stateLine.innerHTML = '<div class="msa-state ok">✅ ' + t("msaCached", "已缓存认证令牌(以用户名命名)，无需再次登录") + ' <span class="mono">[' + esc(username) + ']</span></div>';
+          } else {
+            stateLine.innerHTML = '<div class="msa-state none">' + t("msaNoCache", "尚无缓存令牌。点击下方按钮开始设备码授权，按提示在浏览器完成登录(支持邮箱验证/双因素)。") + "</div>";
+          }
+
+          const startBtn = $("msaStartBtn");
+          startBtn.disabled = waiting;
+          startBtn.textContent = waiting
+            ? t("msaStarting", "等待浏览器授权...")
+            : (msaCacheState && msaCacheState.cached ? t("msaReauthBtn", "重新授权") : t("msaStartBtn", "开始设备码授权"));
+        }
+
+        async function msaStartLogin() {
+          const btn = $("msaStartBtn");
+          try {
+            btn.disabled = true;
+            const uname = ($("msaUsername").value || "").trim();
+            if (uname && uname !== (state.lastStatus || {}).username) {
+              await control("set_username", false, { value: uname });
+            }
+            await bridge.apiPost("msa/start", { username: uname });
+            toast(t("msaStarting", "授权已发起，请查看上方提示"));
+            setTimeout(refreshStatus, 1200);
+          } catch (e) {
+            toast(((e && e.message) || String(e)).slice(0, 160));
+            btn.disabled = false;
+          }
+        }
+
         // ---------- 事件渲染 ----------
         function renderEvents(list) {
           if (!list || !list.length) return;
@@ -476,10 +632,10 @@
         }
 
         // ---------- 控制 ----------
-        async function control(action, confirmMsg) {
-          if (confirmMsg && !window.confirm(confirmMsg)) return;
+        async function control(action, confirmMsg, extra) {
+          if (confirmMsg === true || (typeof confirmMsg === "string" && !window.confirm(confirmMsg))) return;
           try {
-            const r = await bridge.apiPost("control", { action });
+            const r = await bridge.apiPost("control", { action, ...(extra || {}) });
             toast((r && r.message) || "OK");
           } catch (e) {
             toast(((e && e.message) || String(e)).slice(0, 160));
@@ -517,6 +673,17 @@
 
           $("btnRefresh").addEventListener("click", refreshStatus);
           $("btnShot").addEventListener("click", takeShot);
+          // 正版登录卡片
+          $("authOffline").addEventListener("click", () => control("set_auth", false, { value: "offline" }));
+          $("authMicrosoft").addEventListener("click", () => control("set_auth", false, { value: "microsoft" }));
+          $("msaSaveUser").addEventListener("click", async () => {
+            const v = ($("msaUsername").value || "").trim();
+            if (v) {
+              await control("set_username", false, { value: v });
+              setTimeout(refreshStatus, 400);
+            }
+          });
+          $("msaStartBtn").addEventListener("click", msaStartLogin);
           $("modeView").addEventListener("click", () => setMode("view"));
           $("modeMap").addEventListener("click", () => setMode("map"));
           $("autoRefresh").addEventListener("change", applyAutoRefresh);

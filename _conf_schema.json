@@ -17,7 +17,8 @@
       "username": {
         "description": "机器人游戏 ID",
         "type": "string",
-        "default": "AstrBot"
+        "default": "AstrBot",
+        "hint": "离线模式=游戏内 ID；微软正版=仅作为令牌缓存的标识(游戏 ID 以微软账号为准)，保持固定即可。"
       },
       "auth": {
         "description": "登录方式",
@@ -25,14 +26,14 @@
         "default": "offline",
         "options": ["offline", "microsoft"],
         "labels": ["离线模式", "微软正版"],
-        "hint": "离线模式适用于本地/局域网/关闭正版验证的服务器；微软正版需要可访问微软登录服务，首次登录会推送授权链接。"
+        "hint": "离线模式适用于本地/局域网/关闭正版验证的服务器。微软正版采用【设备码授权】：进服时授权链接和代码会推送到会话与网页，在浏览器里完成登录(含邮箱验证码/双因素验证，都在微软页面操作)，令牌会缓存，之后自动登录、无需重复授权。"
       },
       "password": {
-        "description": "微软账号密码",
+        "description": "微软账号密码(旧式，不推荐)",
         "type": "string",
         "default": "",
         "secret": true,
-        "hint": "仅 microsoft 登录方式需要，离线模式请留空。"
+        "hint": "已被微软基本限制：带邮箱验证/双因素的账号必定失败。强烈建议留空——留空时自动使用设备码授权(支持一切账号，包括需要邮箱验证的)。"
       },
       "version": {
         "description": "游戏版本",

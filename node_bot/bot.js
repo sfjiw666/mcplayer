@@ -107,6 +107,26 @@ async function doConnect(args) {
   if (connecting) throw new Error('正在连接中，请稍候')
   connecting = true
 
+  // 微软正版登录参数(minecraft-protocol/prismarine-auth)：
+  // - profilesFolder: 令牌缓存目录，刷新令牌长期有效，之后免授权直接进服
+  // - onMsaCode: 设备码授权回调——推送链接+代码到 Python 端(转发到群/UI)，
+  //   用户在浏览器完成登录(含邮箱验证码/双因素在内的全部验证都在微软页面进行)
+  const msaHooks = {}
+  if (args.auth === 'microsoft') {
+    if (args.profilesFolder) {
+      msaHooks.profilesFolder = args.profilesFolder
+    }
+    msaHooks.onMsaCode = (resp) => {
+      const r = resp || {}
+      emit('msa_code', {
+        message: r.message ?? null,
+        user_code: r.userCode ?? r.user_code ?? null,
+        verification_uri: r.verificationUri ?? r.verification_uri ?? 'https://www.microsoft.com/link',
+        expires_in: r.expiresIn ?? null,
+      })
+    }
+  }
+
   const mineflayer = require('mineflayer')
   const { pathfinder } = require('mineflayer-pathfinder')
 
@@ -118,7 +138,10 @@ async function doConnect(args) {
     version: args.version && String(args.version).trim() ? String(args.version).trim() : false,
     hideErrors: false,
     checkTimeoutInterval: 60 * 1000,
+    ...msaHooks,
   }
+  // 旧式密码直登：微软已基本限制(2FA/邮箱验证账号必失败)，minecraft-protocol 官方也建议
+  // 移除 password 字段。仅当用户显式填写时才传递以保持兼容。
   if (args.auth === 'microsoft' && args.password) settings.password = args.password
 
   connectArgs = { ...args }
@@ -127,6 +150,11 @@ async function doConnect(args) {
   bot.loadPlugin(pathfinder)
 
   // ---- 事件转发 ----
+  bot.on('session', (session) => {
+    // 微软正版授权完成(minecraft-protocol 认证通过)，携带真实游戏 ID
+    const name = session && session.selectedProfile ? session.selectedProfile.name : null
+    emit('msa_session', { username: name ?? null })
+  })
   bot.once('login', () => {
     console.error('[mc] 已登录:', bot.username)
     emit('login', { username: bot.username, host: settings.host, port: settings.port, version: bot.version })
@@ -908,6 +936,9 @@ async function doCommand(args) {
   return { sent: true }
 }
 
+// ---- 微软设备码授权(独立于进服，可在 UI 直接触发) ----
+let msaRunning = false
+
 // 上游实际可用的正式版本（过滤快照/rc），供诊断版本兼容问题
 function latestPlayableVersions(count = 8) {
   try {
@@ -939,6 +970,55 @@ const HANDLERS = {
       }
     })(),
   }),
+  // 设备码授权：立即返回 started，链接/代码经 msa_code 事件推送，成功经 msa_session 事件回报
+  msa_start: async (a) => {
+    if (msaRunning) throw new Error('已有授权流程在进行中，请先完成或稍候')
+    const username = a.username || 'AstrBot'
+    const cacheDir = a.profilesFolder || require('path').join(__dirname, 'msa-cache')
+    msaRunning = true
+    // 后台执行(设备码流程需要等用户在浏览器完成登录)
+    ;(async () => {
+      try {
+        const { Authflow, Titles } = require('prismarine-auth')
+        const flow = new Authflow(
+          username,
+          cacheDir,
+          { flow: 'live', authTitle: Titles.MinecraftNintendoSwitch },
+          (resp) => {
+            const r = resp || {}
+            emit('msa_code', {
+              message: r.message ?? null,
+              user_code: r.userCode ?? r.user_code ?? null,
+              verification_uri: r.verificationUri ?? r.verification_uri ?? 'https://www.microsoft.com/link',
+              expires_in: r.expiresIn ?? null,
+            })
+          }
+        )
+        const { token, profile } = await flow.getMinecraftJavaToken({ fetchProfile: true })
+        emit('msa_session', {
+          username: profile && profile.name ? profile.name : null,
+          cached: !!token,
+        })
+      } catch (e) {
+        emit('msa_error', { message: String((e && e.message) || e).slice(0, 240) })
+      } finally {
+        msaRunning = false
+      }
+    })()
+    return { started: true, username }
+  },
+  // 缓存状态：msa_cache 目录下存在 *-cache.json 即视为已有令牌
+  msa_status: async (a) => {
+    const fs = require('fs')
+    const dir = a.profilesFolder
+    try {
+      if (!dir || !fs.existsSync(dir)) return { cached: false, files: 0 }
+      const files = fs.readdirSync(dir).filter((f) => f.endsWith('-cache.json'))
+      return { cached: files.length > 0, files: files.length }
+    } catch (e) {
+      return { cached: false, files: 0, error: String(e.message || e) }
+    }
+  },
   connect: doConnect,
   disconnect: doDisconnect,
   status: async () => doStatus(),

@@ -67,7 +67,7 @@ HELP_TEXT = """🎮 Minecraft 玩家插件
 提示: 也可以直接 @机器人 用自然语言指挥(需要已进服)。"""
 
 
-@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.2.1")
+@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.0")
 class McPlayerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -117,6 +117,8 @@ class McPlayerPlugin(Star):
         self._event_seq = 0  # 事件序号，SSE 据此通知前端拉取
         self._shot_lock = asyncio.Lock()  # 截屏并发保护(视图页与聊天指令互斥)
         self._last_shot_source: str | None = None  # 最近一次截屏来源: viewer|topdown
+        self._msa_state: dict | None = None  # 微软设备码授权进行中的状态(供 UI 显示)
+        self._msa_pushed_code: str | None = None  # 已推送过的设备码(判重)
         self._terminated = False
 
     # ================= 生命周期 =================
@@ -143,6 +145,8 @@ class McPlayerPlugin(Star):
                 ("/screenshot", self.web_screenshot, ["GET"], "Take a game screenshot"),
                 ("/events", self.web_events, ["GET"], "Recent game events"),
                 ("/control", self.web_control, ["POST"], "Dashboard control actions"),
+                ("/msa/start", self.web_msa_start, ["POST"], "Start Microsoft device-code login"),
+                ("/msa/status", self.web_msa_status, ["GET"], "Microsoft token cache status"),
                 ("/stream", self.web_stream, ["GET"], "SSE status stream"),
             ]
             for route, handler, methods, desc in routes:
@@ -363,6 +367,9 @@ class McPlayerPlugin(Star):
             "is_raining": False,
             "players": [],
             "viewer_port": self._cfg("node").get("viewer_port") or 3000,
+            "msa": self._msa_state,
+            "auth_mode": self._cfg("server").get("auth") or "offline",
+            "username": self._cfg("server").get("username") or "AstrBot",
         }
         if not data["online"]:
             return json_response(data)
@@ -451,6 +458,53 @@ class McPlayerPlugin(Star):
             "total": data.get("total") or 0,
         })
 
+    async def web_msa_start(self):
+        """POST /msa/start — 触发微软设备码授权(独立于进服)。
+
+        立即返回 started；链接/代码经 msa_code 事件推送(聊天+UI 横幅)，
+        完成后 msa_session 事件回报并缓存令牌(以配置的用户名命名)。
+        """
+        payload = await request.json(default={})
+        username = str(payload.get("username") or (self._cfg("server").get("username") or "AstrBot"))
+        try:
+            self._sync_runtime()
+            data = await self.bridge.request(
+                "msa_start",
+                {
+                    "username": username,
+                    "profilesFolder": os.path.join(self.data_dir, "msa_cache"),
+                },
+                timeout=25,
+            )
+            return json_response({"started": True, "username": (data or {}).get("username") or username})
+        except Exception as e:
+            return error_response(f"启动授权失败: {e}", status_code=500)
+
+    async def web_msa_status(self):
+        """GET /msa/status — 令牌缓存状态。"""
+        username = request.query.get("username") or (self._cfg("server").get("username") or "AstrBot")
+        msa_dir = os.path.join(self.data_dir, "msa_cache")
+        cached = False
+        files = 0
+        try:
+            if os.path.isdir(msa_dir):
+                files = sum(
+                    1 for f in os.listdir(msa_dir) if f.endswith("-cache.json")
+                )
+                cached = files > 0
+        except OSError:
+            pass
+        return json_response(
+            {
+                "cached": cached,
+                "files": files,
+                "username": username,
+                "cache_dir": msa_dir,
+                "auth_mode": self._cfg("server").get("auth") or "offline",
+                "running": bool(self._msa_state),
+            }
+        )
+
     async def web_events(self):
         """GET /events — 最近的游戏事件。"""
         return json_response({"events": self._web_events, "seq": self._event_seq})
@@ -492,6 +546,21 @@ class McPlayerPlugin(Star):
             if action == "stop":
                 await self.bridge.request("stop", timeout=15)
                 return json_response({"message": "已停止当前动作"})
+            if action == "set_auth":
+                value = str(payload.get("value") or "")
+                if value not in ("offline", "microsoft"):
+                    return error_response("无效的登录方式", status_code=400)
+                self.config["server"]["auth"] = value
+                self.config.save_config()
+                self._record_event("info", f"登录方式已切换为: {'微软正版' if value == 'microsoft' else '离线模式'}")
+                return json_response({"message": "登录方式已切换，下次进服生效"})
+            if action == "set_username":
+                value = str(payload.get("value") or "").strip()
+                if not value or len(value) > 32:
+                    return error_response("用户名需为 1~32 个字符", status_code=400)
+                self.config["server"]["username"] = value
+                self.config.save_config()
+                return json_response({"message": f"已保存，令牌将以用户名 {value} 命名缓存"})
             return error_response(f"未知操作: {action}", status_code=400)
         except BridgeError as e:
             return error_response(str(e), status_code=500)
@@ -523,6 +592,9 @@ class McPlayerPlugin(Star):
             "online": self.bridge_online(),
             "agent_mode": self.agent.running_mode,
             "busy": None,
+            "msa": self._msa_state,
+            "auth_mode": self._cfg("server").get("auth") or "offline",
+            "username": self._cfg("server").get("username") or "AstrBot",
         }
         if not data["online"]:
             return data
@@ -561,6 +633,7 @@ class McPlayerPlugin(Star):
             if name == "login":
                 self._mc_online = True
                 self._reconnects = 0
+                self._msa_state = None
                 self._record_event("info", f"已登录为 {data.get('username')}")
             elif name == "spawn":
                 self._mc_online = True
@@ -588,8 +661,37 @@ class McPlayerPlugin(Star):
                 self._record_event("info", f"连接结束: {data.get('reason') or '未知'}")
                 self._mc_online = False
                 asyncio.create_task(self._handle_disconnect(str(data.get("reason") or "")))
+            elif name == "msa_code":
+                # 微软设备码授权：推送链接与代码(浏览器里完成包括邮箱验证在内的全部验证)
+                code = str(data.get("user_code") or "")
+                uri = str(data.get("verification_uri") or "https://www.microsoft.com/link")
+                self._msa_state = {
+                    "user_code": code,
+                    "verification_uri": uri,
+                    "expires_in": data.get("expires_in"),
+                }
+                self._record_event("login", f"正版授权待完成: 打开 {uri} 输入 {code}")
+                if code and code != self._msa_pushed_code:
+                    self._msa_pushed_code = code
+                    msg = (
+                        f"🔐 微软正版授权待完成\n"
+                        f"1️⃣ 在浏览器打开: {uri}\n"
+                        f"2️⃣ 输入代码: {code}\n"
+                        f"(在微软页面完成登录即可，邮箱验证码/双因素都在浏览器里操作；"
+                        f"授权一次后会缓存令牌，之后自动登录)"
+                    )
+                    await self.push_text(msg)
+            elif name == "msa_session":
+                name_ = data.get("username")
+                self._msa_state = None
+                self._record_event("login", f"正版授权成功: {name_ or '已认证'}")
+                await self.push_text(f"✅ 微软正版授权成功{('，账号: ' + str(name_)) if name_ else ''}！令牌已缓存，之后自动登录。")
+            elif name == "msa_error":
+                self._msa_state = None
+                self._record_event("kicked", f"正版授权失败: {data.get('message')}")
+                logger.warning(f"[{PLUGIN_NAME}] 微软授权失败: {data.get('message')}")
             elif name == "login_url":
-                self._record_event("info", "等待微软正版授权...")
+                self._record_event("login", "收到微软授权链接")
                 await self.push_text(f"🔐 微软正版授权：请在浏览器打开以下链接完成登录(10分钟内有效):\n{data.get('url')}")
             elif name == "viewer":
                 if not data.get("enabled"):
@@ -689,6 +791,8 @@ class McPlayerPlugin(Star):
             "auth": srv.get("auth") or "offline",
             "password": srv.get("password") or "",
             "version": srv.get("version") or "",
+            # 微软正版：令牌缓存目录(刷新令牌长期有效，之后免授权直接进服)
+            "profilesFolder": os.path.join(self.data_dir, "msa_cache"),
             "viewer": bool(self._cfg("node").get("viewer_enabled", True)),
             "viewerOptions": {
                 "port": int(self._cfg("node").get("viewer_port") or 3000),
