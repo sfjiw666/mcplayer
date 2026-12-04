@@ -367,6 +367,7 @@ class McPlayerPlugin(Star):
             "is_raining": False,
             "players": [],
             "viewer_port": self._cfg("node").get("viewer_port") or 3000,
+            "bridge_running": self.bridge.is_running(),
             "msa": self._msa_view(),
             "auth_mode": self._cfg("server").get("auth") or "offline",
             "username": self._cfg("server").get("username") or "AstrBot",
@@ -517,6 +518,18 @@ class McPlayerPlugin(Star):
             if action == "join":
                 if self.bridge_online():
                     return json_response({"message": "机器人已在线"})
+                # 状态自愈：Node 端实际仍在线而 Python 状态丢失(重载/事件丢失)时，先断开清场
+                try:
+                    ping = await self.bridge.request("ping", timeout=10)
+                    if ping.get("online"):
+                        logger.info(f"[{PLUGIN_NAME}] 检测到 Node 端仍在线而状态不同步，先断开旧连接")
+                        try:
+                            await self.bridge.request("disconnect", timeout=30)
+                        except Exception:
+                            pass
+                        self._mc_online = False
+                except Exception:
+                    pass
                 # 微软正版且设备码授权进行中 → 先完成浏览器授权，否则新连接会把当前码作废
                 if (self._cfg("server").get("auth") or "offline") == "microsoft" and self._msa_state:
                     return error_response(
@@ -534,7 +547,11 @@ class McPlayerPlugin(Star):
             if action == "leave":
                 if self.agent.running_mode:
                     await self.agent.stop_auto()
-                await self.bridge.request("disconnect", timeout=30)
+                if self.bridge.is_running():
+                    try:
+                        await self.bridge.request("disconnect", timeout=30)
+                    except Exception as e:
+                        logger.warning(f"[{PLUGIN_NAME}] 网页断开时桥接异常(仍按已离开处理): {e}")
                 self._mc_online = False
                 self._record_event("info", "离开服务器 (网页)")
                 return json_response({"message": "已离开服务器"})
@@ -597,6 +614,7 @@ class McPlayerPlugin(Star):
         """web_status 的数据部分(SSE 复用)，不构造 HTTP 响应。"""
         data = {
             "online": self.bridge_online(),
+            "bridge_running": self.bridge.is_running(),
             "agent_mode": self.agent.running_mode,
             "busy": None,
             "msa": self._msa_view(),
@@ -847,6 +865,19 @@ class McPlayerPlugin(Star):
             yield event.plain_result("机器人已在线，请先 /mc leave")
             return
 
+        # 状态自愈：Node 端实际仍在线而 Python 状态丢失(重载/事件丢失)时，先断开清场
+        try:
+            ping = await self.bridge.request("ping", timeout=10)
+            if ping.get("online"):
+                yield event.plain_result("ℹ️ 检测到旧连接仍存活，正在清场后重新进入...")
+                try:
+                    await self.bridge.request("disconnect", timeout=30)
+                except Exception:
+                    pass
+                self._mc_online = False
+        except Exception:
+            pass
+
         # 微软正版且设备码授权进行中 → 先完成浏览器授权，避免新连接顶掉当前设备码
         if (srv.get("auth") or "offline") == "microsoft" and self._msa_state:
             yield event.plain_result(
@@ -899,6 +930,10 @@ class McPlayerPlugin(Star):
                 await self.agent.stop_auto()
         except Exception as e:
             logger.warning(f"[{PLUGIN_NAME}] 停止自动游玩失败: {e}")
+        if not self.bridge.is_running():
+            self._mc_online = False
+            yield event.plain_result("机器人当前未连接服务器")
+            return
         try:
             await self.bridge.request("disconnect", timeout=30)
             yield event.plain_result("👋 已离开服务器")

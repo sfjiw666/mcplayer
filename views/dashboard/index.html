@@ -396,10 +396,12 @@
             .map(([k, v]) => '<div class="k">' + k + '</div><div class="v">' + v + "</div>")
             .join("");
 
-          // 控制按钮可用性
+          // 控制按钮可用性：Leave/Stop 只要桥接进程活着就可点
+          // （状态短暂不同步时也允许强制断开，避免按钮永远灰色没有出路）
+          const procAlive = s.bridge_running === true;
           $("btnJoin").disabled = on;
-          $("btnLeave").disabled = !on;
-          $("btnStop").disabled = !on;
+          $("btnLeave").disabled = !procAlive;
+          $("btnStop").disabled = !procAlive && !on;
           $("btnAuto").disabled = !on && !s.agent_mode;
           $("btnAuto").textContent = s.agent_mode === "auto"
             ? t("autoOff", "停止自动游玩")
