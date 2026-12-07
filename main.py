@@ -67,7 +67,7 @@ HELP_TEXT = """🎮 Minecraft 玩家插件
 提示: 也可以直接 @机器人 用自然语言指挥(需要已进服)。"""
 
 
-@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.2")
+@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.3")
 class McPlayerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

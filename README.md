@@ -202,6 +202,14 @@ MIT © 2026 梦创 · 交流群 167017318
 
 ## 更新日志
 
+### v1.3.3 (2026-12-07)
+
+- 🐛 **修复寻路(goto)报 `bot.pathfinder.on is not a function`**：mineflayer-pathfinder 2.4.x
+  重构了实现，`bot.pathfinder` 是普通对象且事件挂在 bot 上，旧式 `bot.pathfinder.on('path_update')`
+  会抛 TypeError 导致无法行走。已改为监听 bot 级事件，并给 goto 加了寻路模块就绪防御检查
+  (异常时给出明确指引而非裸错误)
+- 🎒 修复背包槽位数据(46 格含盔甲/副手)
+
 ### v1.3.2 (2026-12-04)
 
 - 🐛 **修复换服/重连报 "already connected to this proxy"**：
