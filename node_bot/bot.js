@@ -505,6 +505,11 @@ async function equipBestTool(block) {
 
 async function doGoto(args) {
   if (!isOnline()) throw new Error('机器人未连接服务器')
+  // 防御检查：pathfinder 2.4.x 中 bot.pathfinder 是普通对象(方法逐个挂载)，且事件挂在 bot 上。
+  // 若上游再改导出/初始化结构，给出明确指引而非裸 TypeError。
+  if (!bot.pathfinder || typeof bot.pathfinder.setGoal !== 'function' || typeof bot.pathfinder.setMovements !== 'function') {
+    throw new Error('寻路模块未就绪(pathfinder 加载异常)。请 /mc leave 后重新进入服务器重试；或改用 /mc move 前/后/左/右 移动')
+  }
   const { Movements, goals } = require('mineflayer-pathfinder')
 
   let movements
@@ -534,7 +539,7 @@ async function doGoto(args) {
       done = true
       clearTimeout(timeout)
       bot.removeListener('goal_reached', onReached)
-      if (bot.pathfinder) bot.pathfinder.removeListener('path_update', onPath)
+      bot.removeListener('path_update', onPath)
       cb(arg)
     }
     function onReached() {
@@ -553,7 +558,7 @@ async function doGoto(args) {
     }
 
     bot.once('goal_reached', onReached)
-    bot.pathfinder.on('path_update', onPath)
+    bot.on('path_update', onPath)
     try {
       bot.pathfinder.setGoal(goal)
     } catch (e) {
