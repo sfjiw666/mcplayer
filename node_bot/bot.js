@@ -183,10 +183,44 @@ async function doConnect(args) {
     }
   })
 
-  bot.on('chat', (username, message) => {
+  // ---- 游戏聊天双向通信 ----
+  // 1.20+ 服务器的玩家聊天可能走 'chat' 与 'playerChat' 两条路径(签名聊天等)，
+  // 双监听 + 短窗口去重，确保别人说的话不漏(此前只有单边，实测出现单向通信)。
+  let lastChatKey = ''
+  let lastChatAt = 0
+  const onChatLike = (username, message) => {
+    const key = username + '|' + message
+    const now = Date.now()
+    if (key === lastChatKey && now - lastChatAt < 1500) return // 双通道去重
+    lastChatKey = key
+    lastChatAt = now
     if (!username || username === bot.username) return // 过滤自己的发言，避免回环
     emit('chat', { username, message: String(message) })
+  }
+  bot.on('chat', (username, message) => {
+    onChatLike(username, message)
   })
+  try {
+    bot.on('playerChat', (ev) => {
+      // mineflayer playerChat 事件结构: { senderName, message, ... }，尽量兼容各形态
+      let u = null, m = null
+      if (typeof ev === 'string') {
+        m = ev
+      } else if (ev && typeof ev === 'object') {
+        u = ev.senderName || ev.sender || null
+        const msg = ev.message
+        if (typeof msg === 'string') m = msg
+        else if (msg && typeof msg === 'object') m = msg.text ?? (Array.isArray(msg.translate) ? null : msg.translate) ?? (msg.with ? msg.with.map(String).join(' ') : null)
+        if (!m && ev.content) m = typeof ev.content === 'string' ? ev.content : (ev.content.text ?? null)
+      }
+      if (m) {
+        u = String(u || 'player').replace(/^</, '').replace(/>$/, '')
+        onChatLike(u, m)
+      }
+    })
+  } catch (e) {
+    console.error('[chat] playerChat 监听注册失败(不影响 chat 通道):', e.message)
+  }
 
   bot.on('systemMessage', (message) => {
     const text = String(message)
@@ -522,13 +556,36 @@ async function doGoto(args) {
 
   const range = Math.max(0, Math.min(args.range ?? 1, 8))
   const goal = new goals.GoalNear(args.x, args.y, args.z, range)
-  const timeoutSec = Math.min(args.timeout ?? 120, 300)
+  // 寻路体验优化(实机反馈)：超时收紧到 45s，卡住(位置无进展)自动中断，失败时自动降级重试一次
+  const timeoutSec = Math.min(args.timeout ?? 45, 120)
 
   return await new Promise((resolve, reject) => {
     let done = false
+    let descendTried = false // 垂直不可达时已尝试"走到目标正下方"
+
     const timeout = setTimeout(() => {
       finish(reject, new Error(`寻路超时(${timeoutSec}s)，当前 ${fmtPos(posData())}`))
     }, timeoutSec * 1000)
+
+    // 卡住检测：每 5 秒看位置是否有进展，连续两轮几乎没动就中断(原地在转/被挡)
+    const startPos = posData()
+    let lastCheck = startPos
+    let stallCount = 0
+    const stallTimer = setInterval(() => {
+      if (done) return
+      const p = posData()
+      if (!p) return
+      const moved = Math.hypot(p.x - lastCheck.x, p.y - lastCheck.y, p.z - lastCheck.z)
+      if (moved < 0.8) {
+        stallCount++
+        if (stallCount >= 2) {
+          finish(reject, new Error(`寻路卡住(位置无进展)，已中断于 ${fmtPos(p)}。可重新下发目标或换一条路线`))
+        }
+      } else {
+        stallCount = 0
+        lastCheck = p
+      }
+    }, 5000)
 
     currentOperation = {
       cancel: () => finish(reject, new Error('已取消')),
@@ -538,23 +595,70 @@ async function doGoto(args) {
       if (done) return
       done = true
       clearTimeout(timeout)
+      clearInterval(stallTimer)
       bot.removeListener('goal_reached', onReached)
       bot.removeListener('path_update', onPath)
+      // 确保上一段寻路一定被取消：清目标+松开所有控制，绝不挂着继续走
+      try {
+        if (bot.pathfinder) bot.pathfinder.setGoal(null)
+        for (const c of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) {
+          bot.setControlState(c, false)
+        }
+      } catch (e) { /* ignore */ }
       cb(arg)
     }
     function onReached() {
-      finish(resolve, { position: posData() })
+      const p = posData()
+      // 降级到达：走到正下方但目标高度不可达时，如实说明而不是谎报到达
+      if (descendTried) {
+        const dy = args.y - p.y
+        const dxz = Math.hypot(p.x - args.x, p.z - args.z)
+        if (Math.abs(dy) > 2) {
+          finish(resolve, {
+            position: p,
+            below_target: true,
+            dy: Math.round(dy),
+            note: `已走到目标正下方(${dxz.toFixed(1)}格内)，但目标在${dy > 0 ? '上' : '下'}方 ${Math.abs(Math.round(dy))} 格，这一段我上/下不去——需要楼梯/坡道，或者你下来/搭个路`,
+          })
+          return
+        }
+      }
+      finish(resolve, { position: p })
     }
     function onPath(res) {
       if (res && res.status === 'noPath') {
         finish(reject, new Error('找不到可行路径（可能太远或被地形阻挡）'))
       } else if (res && res.status === 'noPathToGoal') {
-        // 尽力而为：如果已经很近就当作成功
-        const p = posData()
-        const d = Math.hypot(p.x - args.x, p.y - args.y, p.z - args.z)
-        if (d <= Math.max(3, range + 2)) finish(resolve, { position: p, approx: true })
-        else finish(reject, new Error('无法规划到目标的完整路径'))
+        tryDescendOrFinish()
       }
+    }
+
+    // 垂直不可达降级：同层走不到目标 y 时，先走到目标正下方并如实说明
+    function tryDescendOrFinish() {
+      const p = posData()
+      if (!p) { finish(reject, new Error('无法规划到目标的完整路径')); return }
+      const dxz = Math.hypot(p.x - args.x, p.z - args.z)
+      const dy = args.y - p.y
+      // 已经在目标附近(水平/三维)就当作成功
+      const d3 = Math.hypot(dxz, Math.abs(dy))
+      if (d3 <= Math.max(3, range + 2)) { finish(resolve, { position: p, approx: true }); return }
+      if (Math.abs(dy) > 2 && dxz <= 5 && !descendTried) {
+        // 水平能到但高度差明显：降级为"走到目标正下方"
+        descendTried = true
+        const { goals: g2 } = require('mineflayer-pathfinder')
+        bot.pathfinder.setGoal(new g2.GoalNear(args.x, p.y, args.z, 1))
+        return
+      }
+      if (Math.abs(dy) > 2 && dxz <= 5) {
+        finish(resolve, {
+          position: p,
+          below_target: true,
+          dy: Math.round(dy),
+          note: `已走到目标正下方(${dxz.toFixed(1)}格内)，但目标在${dy > 0 ? '上' : '下'}方 ${Math.abs(Math.round(dy))} 格，这一段我上/下不去——需要楼梯/坡道，或者你下来/搭个路`,
+        })
+        return
+      }
+      finish(reject, new Error('无法规划到目标的完整路径'))
     }
 
     bot.once('goal_reached', onReached)
@@ -869,9 +973,19 @@ function doFollow(args) {
   try { movements = new Movements(bot) } catch (e) { movements = new Movements(bot, bot.registry) }
   bot.pathfinder.setMovements(movements)
 
+  let followLostSince = null // 目标消失持续超过该时长 → 判定跟丢并自停，不再傻走到死路
+  const FOLLOW_LOST_MS = 5000
   followTimer = setInterval(() => {
     const t = bot.players[username]
-    if (!t || !t.entity) return
+    if (!t || !t.entity) {
+      if (!followLostSince) followLostSince = Date.now()
+      else if (Date.now() - followLostSince > FOLLOW_LOST_MS) {
+        doFollowStop()
+        emit('follow_lost', { username, after_ms: FOLLOW_LOST_MS })
+      }
+      return
+    }
+    followLostSince = null
     const p = t.entity.position
     try {
       bot.pathfinder.setGoal(new goals.GoalNear(p.x, p.y, p.z, range), true) // dynamic=true 允许动态目标
