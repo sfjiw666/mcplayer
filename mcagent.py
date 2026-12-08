@@ -84,6 +84,11 @@ async def build_observation(bridge, extra_note: str | None = None) -> str:
         lines.append("- 背包: 空")
     if status.get("busy"):
         lines.append(f"- 注意: 机器人当前正在执行: {status.get('busy')}")
+    chats = recent_chats or []
+    if chats:
+        lines.append("- 最近游戏聊天(玩家可能在对你说坐标/求助/下指令，务必回应):")
+        for c in chats[-5:]:
+            lines.append(f"  {c}")
     if extra_note:
         lines.append(f"- 补充: {extra_note}")
     return "\n".join(lines)
@@ -271,7 +276,12 @@ class GameAgent:
             except Exception as e:
                 logger.warning(f"[mcagent] 截屏转码失败: {e}")
 
-        observation = await build_observation(bridge)
+        # 注入最近游戏聊天：让 AI 能"听到"玩家喊话/坐标并回应
+        recent_chats = [
+            f"{e.get('text')}" for e in reversed(self.plugin._web_events)
+            if e.get("type") == "chat"
+        ][:5]
+        observation = await build_observation(bridge, recent_chats=recent_chats)
         try:
             plan = await self._decide(observation, image_uri)
         except AgentError as e:

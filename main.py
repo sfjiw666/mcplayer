@@ -67,7 +67,7 @@ HELP_TEXT = """🎮 Minecraft 玩家插件
 提示: 也可以直接 @机器人 用自然语言指挥(需要已进服)。"""
 
 
-@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.3.3")
+@register(PLUGIN_NAME, "梦创", "让机器人玩 Minecraft 并截屏播报", "v1.4.0")
 class McPlayerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -114,6 +114,7 @@ class McPlayerPlugin(Star):
 
         self._time_mod = _time_mod
         self._web_events: list[dict] = []  # 游戏事件环形缓冲(给视图页)
+        self._chat_history: list[dict] = []  # 游戏聊天历史(供 /mc chatlog 与 AI 观察)
         self._event_seq = 0  # 事件序号，SSE 据此通知前端拉取
         self._shot_lock = asyncio.Lock()  # 截屏并发保护(视图页与聊天指令互斥)
         self._last_shot_source: str | None = None  # 最近一次截屏来源: viewer|topdown
@@ -668,7 +669,12 @@ class McPlayerPlugin(Star):
                     await self.push_text(f"✅ 已重新进入服务器！{data.get('position') or ''}")
             elif name == "chat":
                 self._record_event("chat", f"{data.get('username')}: {data.get('message')}")
-                if self._cfg("notify").get("relay_player_chat"):
+                self._chat_history.append(
+                    {"t": int(self._time_mod.time()), "username": str(data.get("username"))[:32], "message": str(data.get("message"))[:200]}
+                )
+                if len(self._chat_history) > 30:
+                    del self._chat_history[: len(self._chat_history) - 30]
+                if self._cfg("notify").get("relay_player_chat", True):
                     self._queue_chat_relay(f"[MC] {data.get('username')}: {data.get('message')}")
             elif name == "death":
                 self._record_event("death", "机器人死亡")
@@ -709,6 +715,9 @@ class McPlayerPlugin(Star):
                 self._msa_state = None
                 self._record_event("login", f"正版授权成功: {name_ or '已认证'}")
                 await self.push_text(f"✅ 微软正版授权成功{('，账号: ' + str(name_)) if name_ else ''}！令牌已缓存，之后自动登录。")
+            elif name == "follow_lost":
+                self._record_event("info", f"跟随跟丢了 {data.get('username')}，已停在原地")
+                await self.push_text(f"🧭 跟丢了 {data.get('username')}，已停在原地等指令。可以直接在游戏里报坐标或 /mc goto 找过来。")
             elif name == "msa_error":
                 self._msa_state = None
                 self._record_event("kicked", f"正版授权失败: {data.get('message')}")
@@ -1179,6 +1188,22 @@ class McPlayerPlugin(Star):
         yield event.plain_result(f"🎯 任务已接受: {goal}\n进度会实时播报到这里(最多 {self._cfg('ai').get('task_max_rounds') or 15} 轮)")
 
     # ---- 操控指令 ----
+
+    @mc.command("chatlog")
+    async def mc_chatlog(self, event: AstrMessageEvent):
+        """查看最近的游戏内聊天(别人说的话)"""
+        self._sync_runtime()
+        history = self._chat_history or []
+        if not history:
+            yield event.plain_result("暂无游戏内聊天记录")
+            return
+        lines = [f"💬 最近 {len(history[-20:])} 条游戏聊天:"]
+        for c in history[-20:]:
+            import time as _t
+
+            tstr = _t.strftime("%H:%M:%S", _t.localtime(c["t"]))
+            lines.append(f"  [{tstr}] {c['username']}: {c['message']}")
+        yield event.plain_result("\n".join(lines))
 
     @mc.command("say")
     async def mc_say(self, event: AstrMessageEvent):
